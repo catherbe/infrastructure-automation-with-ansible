@@ -1,0 +1,76 @@
+---
+- name: Install Java 21 and Maven
+  ansible.builtin.apt:
+    name:
+      - openjdk-21-jdk
+      - maven
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Create /opt/hotel-service directory
+  ansible.builtin.file:
+    path: /opt/hotel-service
+    state: directory
+    mode: "0755"
+
+- name: Copy hotel-service source code to api node
+  ansible.builtin.copy:
+    src: hotel-service/
+    dest: /opt/hotel-service/
+    mode: "0644"
+
+- name: Ensure global environment variables for DB exist (/etc/environment)
+  ansible.builtin.lineinfile:
+    path: /etc/environment
+    regexp: "^{{ item.key }}="
+    line: "{{ item.key }}={{ item.value }}"
+    create: true
+  loop:
+    - { key: "POSTGRES_HOST", value: "127.0.0.1" }
+    - { key: "POSTGRES_PORT", value: "5432" }
+    - { key: "POSTGRES_DB", value: "{{ postgres_db }}" }
+    - { key: "POSTGRES_USER", value: "{{ postgres_user }}" }
+    - { key: "POSTGRES_PASSWORD", value: "{{ postgres_password }}" }
+
+- name: Build jar (mvn package) for hotel-service and normalize artifact name
+  ansible.builtin.shell: 'set -euo pipefail; mvn -q -DskipTests package; JAR="$(ls -1 target/*.jar | grep -v "^target/original-" | head -n1)"; cp -f "$JAR" /opt/hotel-service/hotel-service.jar'
+  args:
+    chdir: /opt/hotel-service
+    executable: /bin/bash
+
+- name: Install systemd unit for hotels-service
+  ansible.builtin.template:
+    src: hotels-service.service.j2
+    dest: /etc/systemd/system/hotels-service.service
+    mode: "0644"
+  notify:
+    - Reload systemd
+
+- name: Restart consul-envoy to ensure upstream listeners are applied
+  ansible.builtin.systemd:
+    name: consul-envoy
+    state: restarted
+
+- name: Wait for local Consul Envoy upstream listener to Postgres (127.0.0.1:5432)
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 5432
+    timeout: 180
+
+- name: Enable and start hotels-service
+  ansible.builtin.systemd:
+    name: hotels-service
+    enabled: true
+    state: started
+
+- name: Wait for hotels-service health endpoint
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:8082/actuator/health"
+    method: GET
+    status_code: 200
+    return_content: false
+  register: hotels_health
+  retries: 40
+  delay: 3
+  until: hotels_health.status == 200

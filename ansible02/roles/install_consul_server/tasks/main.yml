@@ -1,0 +1,116 @@
+---
+# NOTE:
+# HashiCorp APT repo (apt.releases.hashicorp.com) периодически ломается/недоступен
+# ("does not have a Release file"). Чтобы плейбук стабильно работал на Ubuntu 22.04
+# (в т.ч. arm64/aarch64 на Apple Silicon), ставим Consul из официального release zip.
+
+- name: Remove broken HashiCorp apt repo if it exists (from previous runs)
+  ansible.builtin.file:
+    path: /etc/apt/sources.list.d/hashicorp.list
+    state: absent
+
+- name: Install dependencies for Consul
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - unzip
+    state: present
+    update_cache: true
+
+- name: Set Consul architecture fact
+  ansible.builtin.set_fact:
+    consul_arch: "{{ 'arm64' if ansible_architecture in ['aarch64','arm64'] else 'amd64' }}"
+
+- name: Check if Consul zip already downloaded
+  ansible.builtin.stat:
+    path: "/tmp/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+  register: consul_zip
+
+
+# Иногда (особенно в VM/VirtualBox + IPv6) direct download с
+# releases.hashicorp.com может возвращать 404, хотя файл существует.
+# Поэтому:
+#   1) форсим IPv4 (curl -4)
+#   2) добавляем fallback на зеркало.
+
+- name: Download Consul {{ consul_version }} (linux_{{ consul_arch }}) via curl (IPv4) with mirror fallback
+  ansible.builtin.shell: |
+    set -e
+    dest="/tmp/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+    url1="https://releases.hashicorp.com/consul/{{ consul_version }}/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+    url2="https://mirror.yandex.ru/mirrors/releases.hashicorp.com/consul/{{ consul_version }}/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+
+    # Если остался битый/пустой файл после предыдущих попыток — перекачаем.
+    rm -f "$dest"
+
+    curl -4 -fL --retry 5 --retry-delay 2 -o "$dest" "$url1" || \
+    curl -4 -fL --retry 5 --retry-delay 2 -o "$dest" "$url2"
+  when: not consul_zip.stat.exists or (consul_zip.stat.size | default(0) | int) < 1000000
+
+- name: Ensure Consul unpack directory exists
+  ansible.builtin.file:
+    path: "/tmp/consul_{{ consul_version }}"
+    state: directory
+    mode: "0755"
+
+- name: Unpack Consul archive
+  ansible.builtin.unarchive:
+    src: "/tmp/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+    dest: "/tmp/consul_{{ consul_version }}"
+    remote_src: true
+    creates: "/tmp/consul_{{ consul_version }}/consul"
+
+- name: Install Consul binary to /usr/local/bin
+  ansible.builtin.copy:
+    src: "/tmp/consul_{{ consul_version }}/consul"
+    dest: /usr/local/bin/consul
+    remote_src: true
+    mode: "0755"
+  notify:
+    - Restart consul
+
+- name: Create Consul directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /etc/consul.d
+    - /opt/consul
+
+- name: Copy Consul server config
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../consul01/consul_server.hcl"
+    dest: /etc/consul.d/consul.hcl
+    mode: "0644"
+  notify:
+    - Validate consul config
+    - Restart consul
+
+- name: Install systemd unit for Consul
+  ansible.builtin.template:
+    src: consul.service.j2
+    dest: /etc/systemd/system/consul.service
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart consul
+
+- name: Enable and start Consul
+  ansible.builtin.systemd:
+    name: consul
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Wait for Consul UI/API on port 8500
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:8500/v1/status/leader"
+    method: GET
+    return_content: true
+  register: consul_leader
+  retries: 40
+  delay: 3
+  until: consul_leader.status == 200
+  changed_when: false

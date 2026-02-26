@@ -1,0 +1,212 @@
+---
+- name: Remove broken HashiCorp apt repo if it exists (from previous runs)
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/apt/sources.list.d/hashicorp.list
+    - /etc/apt/sources.list.d/hashicorp.sources
+    - /etc/apt/trusted.gpg.d/hashicorp.gpg
+    - /etc/apt/keyrings/hashicorp.gpg
+  become: true
+  ignore_errors: true
+
+- name: Install base dependencies
+  apt:
+    name:
+      - curl
+      - unzip
+      - ca-certificates
+      - jq
+      - netcat-openbsd
+    state: present
+    update_cache: true
+  become: true
+
+- name: Set Consul/Envoy architecture facts
+  set_fact:
+    consul_arch: "{{ 'arm64' if ansible_architecture in ['aarch64','arm64'] else 'amd64' }}"
+    envoy_arch: "{{ 'aarch64' if ansible_architecture in ['aarch64','arm64'] else 'x86_64' }}"
+
+- name: Set default versions (if not provided by play/inventory)
+  set_fact:
+    consul_version: "{{ consul_version | default('1.22.3') }}"
+    envoy_version: "{{ envoy_version | default('1.33.0') }}"
+
+- name: Pick host-only IP (192.168.56.x) if present; otherwise fallback to default IPv4
+  set_fact:
+    consul_bind_addr: >-
+      {{
+        (ansible_all_ipv4_addresses | select('match','^192\\.168\\.56\\.') | list | first)
+        | default(ansible_default_ipv4.address)
+      }}
+
+- name: Compute Consul server address from inventory (prefer host-only IP)
+  set_fact:
+    consul_server_addr: "{{ hostvars['consul_server'].ansible_host | default(hostvars['consul_server'].ansible_default_ipv4.address) }}"
+
+- name: Check if Consul is already installed
+  stat:
+    path: /usr/local/bin/consul
+  register: consul_bin
+
+- name: Read Consul version (if installed)
+  command: /usr/local/bin/consul version
+  register: consul_ver
+  changed_when: false
+  failed_when: false
+  when: consul_bin.stat.exists
+
+- name: Decide if Consul needs install/upgrade
+  set_fact:
+    consul_needs_install: "{{ (not consul_bin.stat.exists) or (consul_version not in (consul_ver.stdout | default(''))) }}"
+
+- name: Download Consul {{ consul_version }} (linux_{{ consul_arch }}) via curl (IPv4) with fallbacks
+  ansible.builtin.shell: |
+    set -e
+    dest="/tmp/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+    url1="https://releases.hashicorp.com/consul/{{ consul_version }}/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+    url2="https://mirror.yandex.ru/mirrors/releases.hashicorp.com/consul/{{ consul_version }}/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+    rm -f "$dest"
+    curl -4 -fL --retry 5 --retry-delay 2 -o "$dest" "$url1" || curl -4 -fL --retry 5 --retry-delay 2 -o "$dest" "$url2"
+  become: true
+  when: consul_needs_install
+
+- name: Ensure Consul unpack directory exists
+  file:
+    path: /tmp/consul_unpack
+    state: directory
+  become: true
+  when: consul_needs_install
+
+- name: Unpack Consul archive
+  unarchive:
+    src: "/tmp/consul_{{ consul_version }}_linux_{{ consul_arch }}.zip"
+    dest: /tmp/consul_unpack
+    remote_src: true
+  become: true
+  when: consul_needs_install
+
+- name: Install Consul binary to /usr/local/bin
+  copy:
+    src: /tmp/consul_unpack/consul
+    dest: /usr/local/bin/consul
+    mode: "0755"
+    remote_src: true
+  become: true
+  when: consul_needs_install
+
+- name: Read Envoy version (if installed)
+  command: /usr/local/bin/envoy --version
+  register: envoy_ver
+  changed_when: false
+  failed_when: false
+
+- name: Parse Envoy semver safely and decide if Envoy needs install/upgrade
+  set_fact:
+    envoy_needs_install: "{{ (envoy_ver.rc | default(1)) != 0 or (envoy_version not in (envoy_ver.stdout | default(''))) }}"
+
+- name: Download Envoy {{ envoy_version }} static binary from GitHub (IPv4) with fallbacks
+  ansible.builtin.shell: |
+    set -e
+    url1="https://github.com/envoyproxy/envoy/releases/download/v{{ envoy_version }}/envoy-{{ envoy_version }}-linux-{{ envoy_arch }}"
+    dest="/usr/local/bin/envoy"
+    tmp="/tmp/envoy-{{ envoy_version }}-linux-{{ envoy_arch }}"
+    rm -f "$tmp"
+    curl -4 -fL --retry 5 --retry-delay 2 -o "$tmp" "$url1"
+    install -m 0755 "$tmp" "$dest"
+  become: true
+  when: envoy_needs_install
+
+- name: Create Consul directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - /etc/consul.d
+    - /opt/consul
+  become: true
+
+- name: Remove legacy Consul config/service files (to avoid duplicates)
+  file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/consul.d/consul_client.hcl
+    - /etc/consul.d/client.hcl
+    - /etc/consul.d/service.json
+    - /etc/consul.d/hotels-service.hcl
+    - /etc/consul.d/postgres.hcl
+  become: true
+  ignore_errors: true
+
+- name: Copy Consul client config (/etc/consul.d/consul.hcl)
+  copy:
+    src: /vagrant/consul01/consul_client.hcl
+    dest: /etc/consul.d/consul.hcl
+    mode: "0644"
+  become: true
+  notify: Validate consul config
+
+- name: Derive service name for this node
+  set_fact:
+    consul_service_name: "{{ 'hotels-service' if inventory_hostname in groups.get('api_nodes', []) else 'postgres' }}"
+    consul_service_port: "{{ 8082 if inventory_hostname in groups.get('api_nodes', []) else 5432 }}"
+
+- name: Write service definition (/etc/consul.d/service.hcl)
+  template:
+    src: service.hcl.j2
+    dest: /etc/consul.d/service.hcl
+    mode: "0644"
+  become: true
+  notify:
+    - Validate consul config
+    - Restart consul
+
+- name: Install systemd unit for Consul
+  copy:
+    dest: /etc/systemd/system/consul.service
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=Consul agent
+      After=network-online.target
+      Wants=network-online.target
+
+      [Service]
+      ExecStart=/usr/local/bin/consul agent -config-dir=/etc/consul.d
+      Restart=on-failure
+      LimitNOFILE=65536
+
+      [Install]
+      WantedBy=multi-user.target
+  become: true
+
+- name: Install systemd unit for Consul Envoy sidecar
+  template:
+    src: consul-envoy.service.j2
+    dest: /etc/systemd/system/consul-envoy.service
+    mode: "0644"
+  become: true
+  notify: Reload systemd
+
+- name: Enable and start Consul Envoy sidecar
+  ansible.builtin.systemd:
+    name: consul-envoy
+    enabled: true
+    state: restarted
+    daemon_reload: true
+
+- name: Enable and start Consul Envoy sidecar
+  systemd:
+    name: consul-envoy
+    enabled: true
+    state: started
+  become: true
+  notify: Restart consul-envoy
+
+- name: Force join (optional, harmless if already joined)
+  ansible.builtin.shell: "consul join {{ consul_server_addr }} || true"
+  become: true
+  changed_when: false

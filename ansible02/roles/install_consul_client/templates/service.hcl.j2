@@ -1,0 +1,35 @@
+{% if inventory_hostname in groups['db_nodes'] %}
+service {
+  name = "postgres"
+  port = 5432
+
+  connect {
+    sidecar_service {}
+  }
+
+  check {
+    name     = "tcp-5432"
+    tcp      = "127.0.0.1:5432"
+    interval = "10s"
+    timeout  = "1s"
+  }
+}
+{% endif %}
+
+{% if inventory_hostname in groups['api_nodes'] %}
+service {
+  name = "hotels-service"
+  port = 8082
+
+  connect {
+    sidecar_service {
+      proxy {
+        upstreams {
+          destination_name = "postgres"
+          local_bind_port  = 5432
+        }
+      }
+    }
+  }
+}
+{% endif %}

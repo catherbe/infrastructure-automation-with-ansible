@@ -1,0 +1,17 @@
+[Unit]
+Description=Hotels Service (Spring Boot)
+After=network-online.target consul-envoy.service
+Wants=network-online.target
+Requires=consul-envoy.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/environment
+WorkingDirectory=/opt/hotel-service
+ExecStart=/usr/bin/java -jar /opt/hotel-service/hotel-service.jar
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

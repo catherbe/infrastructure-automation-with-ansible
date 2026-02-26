@@ -1,0 +1,15 @@
+[Unit]
+Description=Consul agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/consul agent -config-dir=/etc/consul.d
+ExecReload=/usr/local/bin/consul reload
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,15 @@
+# Общие переменные
+consul_datacenter: "dc1"
+consul_server_ip: "192.168.56.10"
+
+# Consul version (ставим фиксированную, чтобы не зависеть от APT репозитория HashiCorp)
+consul_version: "1.22.3"
+
+# Postgres для hotels-service
+postgres_db: "hotels_db"
+postgres_user: "hotels_user"
+postgres_password: "hotels_password"
+
+# Имена сервисов в Consul (важно: должны совпадать с service definition)
+consul_postgres_service_name: "postgres"
+consul_hotels_service_name: "hotels-service"

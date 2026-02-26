@@ -1,0 +1,44 @@
+Vagrant.configure("2") do |config|
+  # IMPORTANT: In this project we use ONLY this box (works on Apple Silicon / M3 too)
+  config.vm.box = "bento/ubuntu-22.04"
+
+  # Disable default synced folder (it would sync only consul01/)
+  config.vm.synced_folder ".", "/vagrant", disabled: true
+
+  # Sync the whole src/ directory to /vagrant inside every VM
+  # Vagrantfile is inside src/consul01, so ../ == src/
+  config.vm.synced_folder "..", "/vagrant"
+
+  # VirtualBox NAT DNS fix (часто помогает, когда внутри VM не резолвятся домены)
+  config.vm.provider "virtualbox" do |vb|
+    vb.customize ["modifyvm", :id, "--natdnshostresolver1", "on"]
+    vb.customize ["modifyvm", :id, "--natdnsproxy1", "on"]
+  end
+
+  # Internal network for Vagrant private network
+  NET = "192.168.56."
+
+  config.vm.define "consul_server" do |cs|
+    cs.vm.hostname = "consul-server"
+    cs.vm.network "private_network", ip: "#{NET}10"
+    # Consul UI
+    cs.vm.network "forwarded_port", guest: 8500, host: 8500
+  end
+
+  config.vm.define "api" do |api|
+    api.vm.hostname = "api"
+    api.vm.network "private_network", ip: "#{NET}11"
+    # Hotels-service (API)
+    api.vm.network "forwarded_port", guest: 8082, host: 8082
+  end
+
+  config.vm.define "db" do |db|
+    db.vm.hostname = "db"
+    db.vm.network "private_network", ip: "#{NET}12"
+  end
+
+  config.vm.define "manager" do |m|
+    m.vm.hostname = "manager"
+    m.vm.network "private_network", ip: "#{NET}13"
+  end
+end

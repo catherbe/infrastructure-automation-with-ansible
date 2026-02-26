@@ -1,0 +1,17 @@
+[Unit]
+Description=Consul Envoy sidecar for {{ consul_service_name }}
+After=network-online.target consul.service
+Wants=network-online.target consul.service
+
+[Service]
+Type=simple
+Restart=on-failure
+Environment="CONSUL_HTTP_ADDR=127.0.0.1:8500"
+
+ExecStartPre=/bin/bash -lc 'for i in {1..60}; do curl -sf http://127.0.0.1:8500/v1/agent/self >/dev/null && exit 0; sleep 1; done; exit 1'
+ExecStart=/usr/local/bin/consul connect envoy -sidecar-for {{ consul_service_name }} -grpc-addr=127.0.0.1:8502 -admin-bind=127.0.0.1:19000
+ExecStop=/bin/kill -s SIGINT $MAINPID
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

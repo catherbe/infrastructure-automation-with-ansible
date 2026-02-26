@@ -1,0 +1,13 @@
+---
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Validate consul config
+  ansible.builtin.command: /usr/local/bin/consul validate /etc/consul.d
+  changed_when: false
+
+- name: Restart consul
+  ansible.builtin.systemd:
+    name: consul
+    state: restarted

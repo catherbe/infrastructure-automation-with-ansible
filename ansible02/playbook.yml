@@ -1,0 +1,81 @@
+---
+- name: Bootstrap python3-apt (needed for Ansible apt module on minimal Ubuntu images)
+  hosts: consul_servers:api_nodes:db_nodes
+  become: true
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Ensure python3 and python3-apt are installed
+      ansible.builtin.raw: |
+        set -eu
+        export DEBIAN_FRONTEND=noninteractive
+
+        systemctl enable --now systemd-resolved 2>/dev/null || true
+        mkdir -p /etc/systemd/resolved.conf.d
+        cat >/etc/systemd/resolved.conf.d/dns.conf <<'EOF'
+        [Resolve]
+        DNS=1.1.1.1 8.8.8.8
+        FallbackDNS=1.0.0.1 8.8.4.4
+        EOF
+        systemctl restart systemd-resolved 2>/dev/null || true
+        resolvectl flush-caches 2>/dev/null || true
+
+        rm -f /etc/apt/sources.list.d/hashicorp.list /etc/apt/sources.list.d/hashicorp*.list 2>/dev/null || true
+
+        systemctl stop apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+        systemctl kill --kill-who=all apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+
+        apt-get -o Dpkg::Lock::Timeout=120 -o Acquire::Retries=3 update
+        apt-get -o Dpkg::Lock::Timeout=120 -o Acquire::Retries=3 install -y python3 python3-apt
+      changed_when: false
+
+- name: Install Consul server
+  hosts: consul_servers
+  become: true
+  roles:
+    - install_consul_server
+
+- name: Install Consul clients + Envoy sidecars
+  hosts: api_nodes:db_nodes
+  become: true
+  roles:
+    - install_consul_client
+
+- name: Allow hotels-service -> postgres in Consul intentions (Service Mesh)
+  hosts: consul_servers
+  become: true
+  vars:
+    src_service: "{{ consul_hotels_service_name }}"
+    dst_service: "{{ consul_postgres_service_name }}"
+  tasks:
+    - name: Wait for Consul HTTP API to be ready
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:8500/v1/status/leader"
+        method: GET
+        return_content: true
+      register: consul_leader
+      retries: 40
+      delay: 3
+      until: consul_leader.status == 200 and (consul_leader.content | trim) != '""'
+      changed_when: false
+
+    - name: Create/Update intention (allow {{ src_service }} -> {{ dst_service }})
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:8500/v1/connect/intentions/exact?source={{ src_service }}&destination={{ dst_service }}"
+        method: PUT
+        body_format: json
+        body:
+          Action: "allow"
+        status_code: [200, 201]
+
+- name: Install PostgreSQL and create hotels_db
+  hosts: db_nodes
+  become: true
+  roles:
+    - install_db
+
+- name: Deploy hotels-service (Java) on api
+  hosts: api_nodes
+  become: true
+  roles:
+    - install_hotels_service

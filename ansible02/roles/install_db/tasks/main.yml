@@ -1,0 +1,157 @@
+---
+- name: Install PostgreSQL
+  ansible.builtin.apt:
+    name:
+      - postgresql
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+  become: true
+
+- name: Ensure PostgreSQL service is enabled and started
+  ansible.builtin.systemd:
+    name: postgresql
+    enabled: true
+    state: started
+  become: true
+
+- name: Detect PostgreSQL major version directory
+  ansible.builtin.find:
+    paths: /etc/postgresql
+    patterns: postgresql.conf
+    file_type: file
+    recurse: true
+  register: pg_conf_find
+  become: true
+
+- name: Set PostgreSQL version fact
+  ansible.builtin.set_fact:
+    pg_version: "{{ (pg_conf_find.files | map(attribute='path') | list | first).split('/')[3] }}"
+  when: pg_conf_find.matched | int > 0
+
+- name: Fail if PostgreSQL version was not detected
+  ansible.builtin.fail:
+    msg: "Could not detect PostgreSQL version in /etc/postgresql"
+  when: pg_version is not defined
+
+- name: Configure PostgreSQL to listen on all interfaces (for Consul Connect sidecar)
+  ansible.builtin.lineinfile:
+    path: "/etc/postgresql/{{ pg_version }}/main/postgresql.conf"
+    regexp: '^#?listen_addresses\s*='
+    line: "listen_addresses = '*'"
+  notify: Restart PostgreSQL
+  become: true
+
+- name: Allow connections from Vagrant host-only network (192.168.56.0/24)
+  ansible.builtin.lineinfile:
+    path: "/etc/postgresql/{{ pg_version }}/main/pg_hba.conf"
+    regexp: '^host\s+all\s+all\s+192\.168\.56\.0/24\s+'
+    line: "host    all             all             192.168.56.0/24            scram-sha-256"
+    insertbefore: '^host\s+'
+  notify: Restart PostgreSQL
+  become: true
+
+- name: Ensure localhost rule exists (127.0.0.1/32)
+  ansible.builtin.lineinfile:
+    path: "/etc/postgresql/{{ pg_version }}/main/pg_hba.conf"
+    regexp: '^host\s+all\s+all\s+127\.0\.0\.1/32\s+'
+    line: "host    all             all             127.0.0.1/32               scram-sha-256"
+    insertbefore: '^host\s+'
+  notify: Restart PostgreSQL
+  become: true
+
+- name: Restart PostgreSQL if config changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for PostgreSQL to be listening on 5432
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 5432
+    timeout: 60
+  become: true
+
+- name: Restart consul-envoy sidecar on db (if present) so it can reach Postgres
+  ansible.builtin.systemd:
+    name: consul-envoy
+    state: restarted
+  ignore_errors: true
+  become: true
+
+- name: Check if database {{ postgres_db }} exists
+  ansible.builtin.command:
+    argv:
+      - sudo
+      - -u
+      - postgres
+      - psql
+      - -tAc
+      - "SELECT 1 FROM pg_database WHERE datname='{{ postgres_db }}'"
+  register: db_exists
+  changed_when: false
+  become: true
+
+- name: Create database {{ postgres_db }}
+  ansible.builtin.command:
+    argv:
+      - sudo
+      - -u
+      - postgres
+      - createdb
+      - "{{ postgres_db }}"
+  when: db_exists.stdout | trim != "1"
+  become: true
+
+- name: Check if user {{ postgres_user }} exists
+  ansible.builtin.command:
+    argv:
+      - sudo
+      - -u
+      - postgres
+      - psql
+      - -tAc
+      - "SELECT 1 FROM pg_roles WHERE rolname='{{ postgres_user }}'"
+  register: user_exists
+  changed_when: false
+  become: true
+
+- name: Create user {{ postgres_user }} with password
+  ansible.builtin.command:
+    argv:
+      - sudo
+      - -u
+      - postgres
+      - psql
+      - -v
+      - ON_ERROR_STOP=1
+      - -c
+      - "CREATE USER {{ postgres_user }} WITH PASSWORD '{{ postgres_password }}';"
+  when: user_exists.stdout | trim != "1"
+  become: true
+
+- name: Grant privileges on database {{ postgres_db }} to {{ postgres_user }}
+  ansible.builtin.command:
+    argv:
+      - sudo
+      - -u
+      - postgres
+      - psql
+      - -v
+      - ON_ERROR_STOP=1
+      - -c
+      - "GRANT ALL PRIVILEGES ON DATABASE {{ postgres_db }} TO {{ postgres_user }};"
+  become: true
+
+- name: Ensure {{ postgres_user }} can use public schema in {{ postgres_db }}
+  ansible.builtin.command:
+    argv:
+      - sudo
+      - -u
+      - postgres
+      - psql
+      - -v
+      - ON_ERROR_STOP=1
+      - -d
+      - "{{ postgres_db }}"
+      - -c
+      - "GRANT ALL ON SCHEMA public TO {{ postgres_user }};"
+  become: true
